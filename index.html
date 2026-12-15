@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow,noarchive">
+<link rel="icon" href="data:,">
+<title>私人试映厅</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#14142a;color:#16152e;font-family:system-ui,"Microsoft YaHei",sans-serif;min-height:100vh;min-height:100dvh;display:grid;place-items:center;padding:24px;background-image:radial-gradient(#414161 1px,transparent 1px),linear-gradient(125deg,#242449,#131329);background-size:9px 9px,cover}
+main{width:min(780px,100%);display:grid;grid-template-columns:41% 59%;border:4px solid #09091b;border-radius:15px;background:#fff8e9;box-shadow:8px 9px #070713;overflow:hidden}
+header{padding:30px 26px;background:radial-gradient(#66153445 1px,transparent 1.5px) 0 0/7px 7px,linear-gradient(154deg,#ff446c 0 72%,#ffcf3d 72%);border-right:4px solid #09091b;display:flex;flex-direction:column;justify-content:center;align-items:center}
+small{font:900 12px monospace;letter-spacing:2px;background:#15152d;color:#ffdb47;padding:6px 12px;transform:rotate(-4deg)}
+h1{font-size:clamp(38px,5.4vw,54px);margin:13px 0 28px;line-height:1.1;letter-spacing:-2px;color:#fff;transform:rotate(-4deg) skew(-7deg);font-weight:1000;white-space:nowrap;text-shadow:3px 4px #121228;-webkit-text-stroke:1.5px #121228}
+svg{width:165px;transform:rotate(6deg)}
+form{padding:32px 34px}label{display:block;font-weight:800;font-size:15px;margin-bottom:6px}
+input,button{width:100%;font:inherit;font-size:17px;border:3px solid #15152d;border-radius:8px;padding:11px 12px;background:white;color:#15152d}
+input{margin-bottom:16px}input:focus{outline:3px solid #59bafd;outline-offset:1px}
+button{background:#ffda39;font-weight:900;cursor:pointer;box-shadow:2px 4px #15152d}button:active{transform:translateY(3px);box-shadow:none}button:disabled{cursor:wait;background:#5ce4bb}
+p{min-height:22px;line-height:1.5;margin:18px 0 0;font-size:14px;color:#545373}p.error{color:#a50938}
+@media(max-width:630px) and (orientation:portrait){main{display:block;max-width:400px}header{border-right:none;border-bottom:4px solid #121228;padding:26px 0 17px}h1{margin-bottom:10px}svg{display:none}form{padding:25px}}
+@media(max-height:495px){body{padding:10px 28px}form{padding:15px 24px}input,button{padding:7px 10px}input{margin-bottom:9px}p{margin-top:10px}svg{width:114px}h1{margin-bottom:14px}header{padding:10px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<small>PRIVATE SCREENING</small>
+<h1>私人试映厅</h1>
+<svg viewBox="0 0 160 144" aria-hidden="true">
+<g stroke="#121228" stroke-width="6" stroke-linejoin="round">
+<rect x="14" y="48" width="132" height="84" rx="6" fill="#65e0dc"/>
+<path d="M14 52h132v20H14z" fill="#121228"/>
+<path d="M14 50l-4-18L137 4l5 18z" fill="#121228"/>
+<path d="M33 31l17 12m12-18 17 12m12-18 17 12m-73 23L24 69m43-15L56 69m43-15L88 69m43-15-11 15" stroke="#fff8e9" stroke-width="10"/>
+<path d="M70 84l27 18-27 16z" fill="#ffdb47"/>
+</g></svg>
+</header>
+<form id="login">
+<label for="user">试映账号</label>
+<input id="user" autocomplete="username" required autocapitalize="none" spellcheck="false" maxlength="64">
+<label for="pass">密码</label>
+<input id="pass" type="password" required autocomplete="current-password" maxlength="128">
+<button id="enter" type="submit">进入试映厅　›</button>
+<p role="status" id="msg">请使用个人试映账号，建议横屏游玩。</p>
+</form>
+</main>
+<script>
+(() => {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const get = window.fetch.bind(window);
+  const encode = s => new TextEncoder().encode(s);
+  const say = (s,bad=false) => { $('msg').textContent=s; $('msg').className=bad?'error':''; };
+  const asHex = bytes => Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('');
+  // 保持同一站点和存档路径，按密文指纹取版本，拒绝新旧缓存混用。
+  async function loadMeta(){
+    const res=await get('./manifest.json?v='+Date.now(),{cache:'no-store'});
+    if(!res.ok) throw Error('manifest');
+    const m=await res.json();
+    if(m.rounds!==600000 || !/^[a-f0-9]{32}$/.test(m.salt)) throw Error('format');
+    return m;
+  }
+  loadMeta().then(m=>{
+    if(!$('enter').disabled) $('enter').textContent='进入试映厅　›　'+m.version.slice(0,6);
+  }).catch(()=>{});
+  $('login').addEventListener('submit',async e=>{
+    e.preventDefault();
+    if($('enter').disabled) return;
+    if(!window.isSecureContext || !crypto.subtle || !window.DecompressionStream){
+      say('请使用新版 Safari 或 Chrome 打开 HTTPS 网址。',true);return;
+    }
+    $('enter').disabled=true;
+    let step='derive';
+    try{
+      say('正在验证试映凭据…');
+      const m=await loadMeta();
+      const salt=Uint8Array.from(m.salt.match(/../g),s=>parseInt(s,16));
+      const secret=encode($('user').value.trim()+'\n'+$('pass').value);
+      const material=await crypto.subtle.importKey('raw',secret,'PBKDF2',false,['deriveKey']);
+      secret.fill(0);
+      const key=await crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt,iterations:m.rounds},
+        material,{name:'AES-GCM',length:256},false,['decrypt']);
+      async function openPart(label){
+        const info=m.assets[label];
+        const res=await get('./'+label+'.bin?v='+info.hash,{cache:'no-cache'});
+        if(!res.ok) throw Error('network');
+        const buf=new Uint8Array(await res.arrayBuffer());
+        if(asHex(await crypto.subtle.digest('SHA-256',buf))!==info.hash) throw Error('version');
+        // 先认证，再解压。文件名也参与认证，防止资源被错置。
+        const raw=await crypto.subtle.decrypt({name:'AES-GCM',iv:buf.subarray(0,12),
+          additionalData:encode('paw-v1/'+label)},key,buf.subarray(12));
+        const stream=new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'));
+        return new Response(stream).arrayBuffer();
+      }
+      step='login';
+      const boot=new TextDecoder().decode(await openPart('boot'));
+      step='game';
+      $('pass').value='';
+      say('验证通过，正在加载游戏引擎…');
+      const files=new Map();
+      files.set('index.wasm',[await openPart('core'),'application/wasm']);
+      say('正在加载游戏资源，建议横屏游玩…');
+      files.set('index.pck',[await openPart('show'),'application/octet-stream']);
+      // 只在当前标签内交给 Godot，服务器不提供这些明文路径。首次读取后释放引用。
+      window.fetch=async(input,options)=>{
+        const url=new URL(input instanceof Request?input.url:input,location.href);
+        const name=url.pathname.split('/').pop();
+        if(url.origin!==location.origin || !files.has(name)) return get(input,options);
+        const [body,type]=files.get(name);
+        files.delete(name);
+        return new Response(body,{headers:{'Content-Type':type,'Content-Length':String(body.byteLength)}});
+      };
+      document.open();
+      document.write(boot);
+      document.close();
+    } catch(err){
+      if(!$('enter')) return;
+      if(step==='login' && err.name==='OperationError'){
+        $('pass').value='';
+        say('账号或密码不正确，请重试。',true);
+      }else say('加载未完成，请检查网络或稍后刷新重试。',true);
+      $('enter').disabled=false;
+    }
+  });
+})();
+</script>
+</body></html>
