@@ -21,6 +21,14 @@ button{background:#ffda39;font-weight:900;cursor:pointer;box-shadow:2px 4px #151
 p{min-height:22px;line-height:1.5;margin:18px 0 0;font-size:14px;color:#545373}p.error{color:#a50938}
 @media(max-width:630px) and (orientation:portrait){main{display:block;max-width:400px}header{border-right:none;border-bottom:4px solid #121228;padding:26px 0 17px}h1{margin-bottom:10px}svg{display:none}form{padding:25px}}
 @media(max-height:495px){body{padding:10px 28px}form{padding:15px 24px}input,button{padding:7px 10px}input{margin-bottom:9px}p{margin-top:10px}svg{width:114px}h1{margin-bottom:14px}header{padding:10px}}
+[hidden]{display:none!important}
+#loading h2{font-size:22px;margin:0 0 15px}
+.line{display:flex;align-items:center;justify-content:space-between;font-size:14px;gap:6px}
+.line strong{font-weight:800}.line output{font-variant-numeric:tabular-nums;text-align:right;font-size:13px}
+progress{display:block;width:100%;height:13px;accent-color:#03695d;margin:5px 0 13px}
+#switch{font-size:15px;padding:8px 10px;background:#64e6c7}
+#loading+p{min-height:2.8em;margin-top:12px}
+@media(max-height:400px){#loading h2{margin-bottom:8px}progress{margin:3px 0 7px}}
 </style>
 </head>
 <body>
@@ -38,11 +46,21 @@ p{min-height:22px;line-height:1.5;margin:18px 0 0;font-size:14px;color:#545373}p
 </g></svg>
 </header>
 <form id="login">
+<div id="fields">
 <label for="user">试映账号</label>
 <input id="user" autocomplete="username" required autocapitalize="none" spellcheck="false" maxlength="64">
 <label for="pass">密码</label>
 <input id="pass" type="password" required autocomplete="current-password" maxlength="128">
 <button id="enter" type="submit">进入试映厅　›</button>
+</div>
+<section id="loading" hidden>
+<h2>正在准备片场</h2>
+<div class="line"><strong>游戏引擎</strong><output id="coreText"></output></div>
+<progress aria-label="游戏引擎" id="coreBar"></progress>
+<div class="line"><strong>游戏资源</strong><output id="showText"></output></div>
+<progress aria-label="游戏资源" id="showBar"></progress>
+<button type="button" id="switch">切换下载线路</button>
+</section>
 <p role="status" id="msg">请使用个人试映账号，建议横屏游玩。</p>
 </form>
 </main>
@@ -54,25 +72,135 @@ p{min-height:22px;line-height:1.5;margin:18px 0 0;font-size:14px;color:#545373}p
   const encode = s => new TextEncoder().encode(s);
   const say = (s,bad=false) => { $('msg').textContent=s; $('msg').className=bad?'error':''; };
   const asHex = bytes => Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('');
-  // 保持同一站点和存档路径，按密文指纹取版本，拒绝新旧缓存混用。
+  const names={boot:'登录文件',core:'游戏引擎',show:'游戏资源'};
+  const mb=n=>(n/1000000).toFixed(1);
+  const routes=['./','https://raw.githubusercontent.com/xmy12345678/PawClub-Preview/main/'];
+  const idle=15000;
+  // 对浏览器内部的解密、解压、缓存访问也设上限，避免某一步一直没有返回。
+  function timed(promise,ms,reason){
+    let timer;
+    return Promise.race([promise,new Promise((_,reject)=>{
+      timer=setTimeout(()=>reject(Error(reason)),ms);
+    })]).finally(()=>clearTimeout(timer));
+  }
   async function loadMeta(){
-    const res=await get('./manifest.json?v='+Date.now(),{cache:'no-store'});
-    if(!res.ok) throw Error('manifest');
-    const m=await res.json();
-    if(m.rounds!==600000 || !/^[a-f0-9]{32}$/.test(m.salt)) throw Error('format');
-    return m;
+    const cancel=new AbortController();
+    try{
+      const res=await timed(get('./manifest.json?v='+Date.now(),{cache:'no-store',signal:cancel.signal}),idle,'manifest');
+      if(!res.ok) throw Error('manifest');
+      const m=await timed(res.json(),idle,'manifest');
+      if(m.rounds!==600000 || !/^[a-f0-9]{32}$/.test(m.salt)) throw Error('format');
+      for(const label of Object.keys(names)){
+        const a=m.assets[label];
+        if(!Number.isSafeInteger(a.packed)||a.packed<29||a.packed>64000000||!/^[a-f0-9]{64}$/.test(a.hash)) throw Error('version');
+      }
+      return m;
+    }finally{cancel.abort();}
+  }
+  // 同一个固定位置只缓存一份校验过的密文。内置浏览器禁用缓存时直接走网络。
+  async function cacheFile(label,info,bytes){
+    const cache=await caches.open('paw-encrypted-v1');
+    const slot=new URL('./saved-'+label,location.href).href;
+    if(bytes){
+      await cache.put(slot,new Response(bytes,{headers:{'X-Paw-Hash':info.hash}}));
+    }else{
+      const res=await cache.match(slot);
+      if(res && res.headers.get('X-Paw-Hash')===info.hash) return new Uint8Array(await res.arrayBuffer());
+    }
+  }
+  async function valid(bytes,info){
+    return bytes?.length===info.packed && asHex(await timed(crypto.subtle.digest('SHA-256',bytes),20000,'hash'))===info.hash;
+  }
+  function paint(job){
+    if(job.label==='boot') return;
+    const bar=$(job.label+'Bar');
+    if(!bar) return;
+    bar.max=job.info.packed;
+    bar.value=job.done;
+    $(job.label+'Text').textContent=job.state+'  '+mb(job.done)+' / '+mb(job.info.packed)+' MB';
+  }
+  // 每收到一段数据就重新计算空闲时间，慢速但有进度的网络不会被总时长切断。
+  async function transfer(job,attempt){
+    const url=routes[job.route]+job.label+'.bin?v='+job.info.hash+(attempt?'&retry='+Date.now():'');
+    const control=job.control=new AbortController();
+    const headers=job.done?{Range:'bytes='+job.done+'-'}:{};
+    let timer;
+    function arm(){
+      clearTimeout(timer);
+      timer=setTimeout(()=>control.abort(),idle);
+    }
+    try{
+      arm();
+      const res=await get(url,{headers,signal:control.signal,cache:'no-store',credentials:'omit'});
+      if(res.status===200){
+        // 跨域服务器可能不公开 Content-Range。返回完整响应时必须从零写入。
+        job.done=0;
+      }else if(res.status===206){
+        const range=res.headers.get('Content-Range');
+        if(range&&!range.startsWith('bytes '+job.done+'-')) throw Error('range');
+      }else throw Error('HTTP '+res.status);
+      arm();
+      if(res.body?.getReader){
+        const reader=res.body.getReader();
+        while(true){
+          const part=await reader.read();
+          if(part.done) break;
+          arm();
+          job.buf.set(part.value,job.done);
+          job.done+=part.value.length;
+          paint(job);
+        }
+      }else{
+        // 个别内置浏览器不提供流式读取。
+        const part=new Uint8Array(await res.arrayBuffer());
+        job.buf.set(part,job.done);
+        job.done+=part.length;
+      }
+      if(job.done!==job.info.packed) throw Error('short');
+    }finally{
+      clearTimeout(timer);
+      control.abort();
+      job.control=null;
+    }
+  }
+  async function download(job){
+    const {label,info}=job;
+    const cached=await timed(cacheFile(label,info),2000,'cache').catch(()=>null);
+    if(await valid(cached,info)){
+      job.state='已缓存';job.done=info.packed;paint(job);return cached;
+    }
+    job.buf=new Uint8Array(info.packed);
+    for(let attempt=0;attempt<4;attempt++){
+      if(job.stop) throw Error('stop');
+      job.state=(attempt?'重试 '+attempt+' · ':'')+(job.route?'备用':'主线');
+      paint(job);
+      try{
+        await transfer(job,attempt);
+        job.state='校验中';paint(job);
+        if(!await valid(job.buf,info)) throw Error('hash');
+        job.state='已完成';paint(job);
+        await timed(cacheFile(label,info,job.buf),2500,'cache').catch(()=>{});
+        return job.buf;
+      }catch(err){
+        if(job.stop) throw err;
+        if(job.done>=info.packed || err.message==='range') job.done=0;
+        job.route=1-job.route;
+        if(attempt===3) throw Error('network:'+label);
+      }
+    }
   }
   loadMeta().then(m=>{
-    if(!$('enter').disabled) $('enter').textContent='进入试映厅　›　'+m.version.slice(0,6);
+    if($('enter')&&!$('enter').disabled) $('enter').textContent='进入试映厅　›　'+m.version.slice(0,6);
   }).catch(()=>{});
   $('login').addEventListener('submit',async e=>{
     e.preventDefault();
     if($('enter').disabled) return;
-    if(!window.isSecureContext || !crypto.subtle || !window.DecompressionStream){
+    if(!window.isSecureContext || !crypto.subtle || !window.DecompressionStream || !window.AbortController){
       say('请使用新版 Safari 或 Chrome 打开 HTTPS 网址。',true);return;
     }
     $('enter').disabled=true;
-    let step='derive';
+    let step='derive',active='登录验证',ticker;
+    const jobs=[];
     try{
       say('正在验证试映凭据…');
       const m=await loadMeta();
@@ -80,29 +208,52 @@ p{min-height:22px;line-height:1.5;margin:18px 0 0;font-size:14px;color:#545373}p
       const secret=encode($('user').value.trim()+'\n'+$('pass').value);
       const material=await crypto.subtle.importKey('raw',secret,'PBKDF2',false,['deriveKey']);
       secret.fill(0);
-      const key=await crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt,iterations:m.rounds},
-        material,{name:'AES-GCM',length:256},false,['decrypt']);
-      async function openPart(label){
-        const info=m.assets[label];
-        const res=await get('./'+label+'.bin?v='+info.hash,{cache:'no-cache'});
-        if(!res.ok) throw Error('network');
-        const buf=new Uint8Array(await res.arrayBuffer());
-        if(asHex(await crypto.subtle.digest('SHA-256',buf))!==info.hash) throw Error('version');
-        // 先认证，再解压。文件名也参与认证，防止资源被错置。
-        const raw=await crypto.subtle.decrypt({name:'AES-GCM',iv:buf.subarray(0,12),
-          additionalData:encode('paw-v1/'+label)},key,buf.subarray(12));
+      const key=await timed(crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt,iterations:m.rounds},
+        material,{name:'AES-GCM',length:256},false,['decrypt']),30000,'derive');
+      const jobFor=label=>({label,info:m.assets[label],state:'连接中',route:0,done:0});
+      async function unpack(job,buf){
+        const label=job.label;
+        active=names[label]+'解密';
+        if(step==='game') say('正在解密'+names[label]+'…');
+        const raw=await timed(crypto.subtle.decrypt({name:'AES-GCM',iv:buf.subarray(0,12),
+          additionalData:encode('paw-v1/'+label)},key,buf.subarray(12)),25000,'decrypt');
+        job.buf=null;
+        active=names[label]+'解压';
+        if(step==='game') say('正在解压'+names[label]+'…');
         const stream=new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'));
-        return new Response(stream).arrayBuffer();
+        const result=await timed(new Response(stream).arrayBuffer(),30000,'unzip');
+        if(result.byteLength!==job.info.size) throw Error('size');
+        return result;
       }
       step='login';
-      const boot=new TextDecoder().decode(await openPart('boot'));
+      const login=jobFor('boot');
+      const boot=new TextDecoder().decode(await unpack(login,await download(login)));
       step='game';
       $('pass').value='';
-      say('验证通过，正在加载游戏引擎…');
+      $('fields').hidden=true;
+      $('loading').hidden=false;
+      $('switch').disabled=false;
+      jobs.push(jobFor('core'),jobFor('show'));
+      jobs.forEach(paint);
+      // 两条线路均只请求同一公开仓库中的密文。切换仅中断还在下载的部分。
+      $('switch').onclick=()=>jobs.forEach(j=>j.control?.abort());
+      const start=Date.now();
+      function summary(){
+        const bytes=jobs[0].done+jobs[1].done;
+        const percent=Math.floor(100*bytes/(jobs[0].info.packed+jobs[1].info.packed));
+        say('已加载 '+percent+'% · '+Math.floor((Date.now()-start)/1000)+' 秒 · 停滞 15 秒自动换线');
+      }
+      summary();
+      ticker=setInterval(summary,1000);
+      await Promise.all(jobs.map(async j=>{j.buf=await download(j);}));
+      clearInterval(ticker);
+      $('switch').disabled=true;
       const files=new Map();
-      files.set('index.wasm',[await openPart('core'),'application/wasm']);
-      say('正在加载游戏资源，建议横屏游玩…');
-      files.set('index.pck',[await openPart('show'),'application/octet-stream']);
+      // 下载可以同时进行，解密、解压依次执行，降低手机的峰值内存。
+      files.set('index.wasm',[await unpack(jobs[0],jobs[0].buf),'application/wasm']);
+      files.set('index.pck',[await unpack(jobs[1],jobs[1].buf),'application/octet-stream']);
+      say('正在启动游戏…');
+      $('switch').onclick=null;
       // 只在当前标签内交给 Godot，服务器不提供这些明文路径。首次读取后释放引用。
       window.fetch=async(input,options)=>{
         const url=new URL(input instanceof Request?input.url:input,location.href);
@@ -116,11 +267,20 @@ p{min-height:22px;line-height:1.5;margin:18px 0 0;font-size:14px;color:#545373}p
       document.write(boot);
       document.close();
     } catch(err){
+      clearInterval(ticker);
+      jobs.forEach(j=>{j.stop=true;j.control?.abort();j.buf=null;});
       if(!$('enter')) return;
+      $('switch').onclick=null;
+      $('loading').hidden=true;
+      $('fields').hidden=false;
       if(step==='login' && err.name==='OperationError'){
         $('pass').value='';
         say('账号或密码不正确，请重试。',true);
-      }else say('加载未完成，请检查网络或稍后刷新重试。',true);
+      }else if(err.message.startsWith('network:')){
+        say(names[err.message.split(':')[1]]+'下载中断，请换网络后重新登录。已完成的文件可复用。',true);
+      }else if(step==='derive'){
+        say('登录页或版本信息未加载，请刷新后重试。',true);
+      }else say(active+'未完成，请复制链接到系统浏览器重试。',true);
       $('enter').disabled=false;
     }
   });
