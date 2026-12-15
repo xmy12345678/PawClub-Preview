@@ -29,6 +29,13 @@ progress{display:block;width:100%;height:13px;accent-color:#03695d;margin:5px 0 
 #switch{font-size:15px;padding:8px 10px;background:#64e6c7}
 #loading+p{min-height:2.8em;margin-top:12px}
 @media(max-height:400px){#loading h2{margin-bottom:8px}progress{margin:3px 0 7px}}
+body.playing{display:block;padding:0;overflow:hidden;background:#09091b;touch-action:none}
+#screen{position:fixed;inset:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);overflow:hidden}
+#stage{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%) rotate(var(--angle,0deg))}
+#game{display:block;border:0;width:100%;height:100%}
+#controls{position:absolute;left:5px;top:50%;transform:translateY(-50%);display:grid;gap:12px}
+#controls button{width:44px;height:44px;padding:0;font-size:14px;border:2px solid #15152d;border-radius:11px;box-shadow:0 2px #050517;touch-action:manipulation}
+#full{background:#64e6c7}
 </style>
 </head>
 <body>
@@ -61,9 +68,17 @@ progress{display:block;width:100%;height:13px;accent-color:#03695d;margin:5px 0 
 <progress aria-label="游戏资源" id="showBar"></progress>
 <button type="button" id="switch">切换下载线路</button>
 </section>
-<p role="status" id="msg">请使用个人试映账号，建议横屏游玩。</p>
+<p role="status" id="msg">手机登录后自动横屏，方向相反时点「翻转」。</p>
 </form>
 </main>
+<div id="screen" hidden>
+  <div id="stage">
+    <div id="controls">
+      <button id="flip" type="button" aria-label="翻转画面方向">翻转</button>
+      <button id="full" type="button">全屏</button>
+    </div>
+  </div>
+</div>
 <script>
 (() => {
   'use strict';
@@ -76,6 +91,76 @@ progress{display:block;width:100%;height:13px;accent-color:#03695d;margin:5px 0 
   const mb=n=>(n/1000000).toFixed(1);
   const routes=['./','https://raw.githubusercontent.com/xmy12345678/PawClub-Preview/main/'];
   const idle=15000;
+  function startGame(boot,files){
+    const screenBox=$('screen'), stage=$('stage'), flip=$('flip'), full=$('full');
+    const root=document.documentElement;
+    const touch=navigator.maxTouchPoints>0 || matchMedia('(pointer:coarse)').matches;
+    const canFull=document.fullscreenEnabled && root.requestFullscreen;
+    let direction=1;
+    function layout(){
+      const w=screenBox.clientWidth, h=screenBox.clientHeight;
+      // 只在触屏浏览器仍给出竖向视口时旋转。原生横屏接管后立即取消，不重启游戏。
+      const turn=touch && h>w;
+      const width=turn?h:w, height=turn?w:h;
+      stage.style.width=width+'px';
+      stage.style.height=height+'px';
+      stage.style.setProperty('--angle',(turn?direction*90:0)+'deg');
+      flip.hidden=!turn;
+      full.hidden=!touch || !canFull;
+      full.textContent=document.fullscreenElement?'退出':'全屏';
+      // 16:10 游戏两边通常已有黑边，窄屏另留按钮位置，避免遮住游戏操作。
+      stage.style.paddingLeft=(!flip.hidden || !full.hidden) && width<height*1.6+108?'54px':'0';
+    }
+    flip.onclick=()=>{direction*=-1;layout();};
+    full.onclick=async()=>{
+      try{
+        if(document.fullscreenElement) await document.exitFullscreen();
+        else await root.requestFullscreen();
+      }catch{
+        full.textContent='受限';
+        setTimeout(layout,1800);
+      }
+    };
+    // 旋转整个游戏窗口，让浏览器将触摸点变换到 Godot 的横屏坐标系。
+    // 单独旋转 canvas 会让引擎仍按竖屏换算输入，导致点击位置错位。
+    const frame=document.createElement('iframe');
+    frame.id='game';
+    frame.title='爪力全开';
+    frame.allow='autoplay; fullscreen';
+    document.body.classList.add('playing');
+    screenBox.hidden=false;
+    layout();
+    stage.appendChild(frame);
+    const game=frame.contentWindow;
+    try{
+      game.document.open();
+      // 内存子窗口没有独立的站点地址。Godot 启动时会查询 PWA 更新，
+      // 让它查询同源外页的注册状态，避免在空白子窗口内触发 InvalidStateError。
+      if(game.navigator.serviceWorker && navigator.serviceWorker){
+        game.navigator.serviceWorker.getRegistration=navigator.serviceWorker.getRegistration.bind(navigator.serviceWorker);
+      }
+      // 明文只在本标签页内存中传给游戏，读取后释放引用。
+      game.fetch=async(input,options)=>{
+        const url=new URL(input instanceof game.Request?input.url:input,location.href);
+        const name=url.pathname.split('/').pop();
+        if(url.origin!==location.origin || !files.has(name)) return get(input,options);
+        const [body,type]=files.get(name);
+        files.delete(name);
+        return new game.Response(body,{headers:{'Content-Type':type,'Content-Length':String(body.byteLength)}});
+      };
+      game.document.write(boot);
+      game.document.close();
+    }catch(err){
+      frame.remove();
+      screenBox.hidden=true;
+      document.body.classList.remove('playing');
+      throw err;
+    }
+    document.querySelector('main').remove();
+    if(window.ResizeObserver) new ResizeObserver(layout).observe(screenBox);
+    window.addEventListener('resize',layout);
+    document.addEventListener('fullscreenchange',layout);
+  }
   // 对浏览器内部的解密、解压、缓存访问也设上限，避免某一步一直没有返回。
   function timed(promise,ms,reason){
     let timer;
@@ -254,18 +339,7 @@ progress{display:block;width:100%;height:13px;accent-color:#03695d;margin:5px 0 
       files.set('index.pck',[await unpack(jobs[1],jobs[1].buf),'application/octet-stream']);
       say('正在启动游戏…');
       $('switch').onclick=null;
-      // 只在当前标签内交给 Godot，服务器不提供这些明文路径。首次读取后释放引用。
-      window.fetch=async(input,options)=>{
-        const url=new URL(input instanceof Request?input.url:input,location.href);
-        const name=url.pathname.split('/').pop();
-        if(url.origin!==location.origin || !files.has(name)) return get(input,options);
-        const [body,type]=files.get(name);
-        files.delete(name);
-        return new Response(body,{headers:{'Content-Type':type,'Content-Length':String(body.byteLength)}});
-      };
-      document.open();
-      document.write(boot);
-      document.close();
+      startGame(boot,files);
     } catch(err){
       clearInterval(ticker);
       jobs.forEach(j=>{j.stop=true;j.control?.abort();j.buf=null;});
